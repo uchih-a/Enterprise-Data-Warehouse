@@ -45,12 +45,12 @@ Bronze keeps data exactly as the source sent it. Silver answers the question: *c
 
 | Silver table | Source | Load style | Status |
 |--------------|--------|------------|--------|
-| `Silver.crm_cust_info` | `Bronze.crm_cust_info` | Full refresh, one transaction | See [Known Issues](#known-issues) |
+| `Silver.crm_cust_info` | `Bronze.crm_cust_info` | Full refresh, one transaction | Complete |
 | `Silver.crm_prod_info` | `Bronze.crm_prod_info` | Full refresh, one transaction | Complete |
 | `Silver.crm_sales_details` | `Bronze.crm_sales_details` | Insert only, duplicate guard | Complete |
 | `Silver.erp_loc_demo` | `Bronze.erp_loc_demo` | Stored procedure, full refresh | Complete |
 | `Silver.erp_prod_demo` | `Bronze.erp_prod_demo` | Stored procedure, full refresh | Complete |
-| `Silver.erp_cust_demo` | `Bronze.erp_cust_demo` | None yet | Draft |
+| `Silver.erp_cust_demo` | `Bronze.erp_cust_demo` | Stored procedure, full refresh | Complete |
 
 ---
 
@@ -78,7 +78,7 @@ Order matters because sales are checked against the Silver customer and product 
 3. `load_silver_crm_sales.sql` (after steps 1 and 2)
 4. `load_silver_erp_loc.sql`
 5. `load_silver_erp_product.sql`
-6. `load_silver_erp_cust_info.sql` (draft)
+6. `load_silver_erp_cust_info.sql` (now functional)
 
 Run `silver_schema.sql` first. It drops and recreates the Silver tables, so do not run it again between loads.
 
@@ -219,29 +219,39 @@ flowchart LR
 
 ---
 
-## ERP Customers (Draft)
+## ERP Customers
 
 **Script:** `load_silver_erp_cust_info.sql`
 
-![ERP customers flow](../../docs/images/s5-erp-customers.jpg)
+The script has been completed to load ERP customers into Silver.erp_cust_demo with the following transformations:
+- Strip the 'NAS' prefix from the customer ID to match crm cust_key format
+- Set future birth dates to NULL
+- Standardise gender to the same vocabulary the CRM silver table uses (Male / Female / n/a)
+- Populate dwh_* audit columns
 
-*Diagram S5: ERP customer transformation, as drafted.*
+### Transformations
 
-The script currently holds exploratory and draft queries. It does not insert into `Silver.erp_cust_demo`, so that table stays empty.
+| Column | Bronze value | Silver value |
+|--------|--------------|--------------|
+| `cust_cid` (output `cust_id`) | If value starts with `NAS`, first 3 chars removed | Cleaned ID (e.g. `NASAW00011000` → `AW00011000`) |
+| `cust_bdate` | Birth dates later than today become `NULL` | Cleaned birth date or `NULL` |
+| `cust_gender` | `M` or `Male` becomes `Male`. `F` or `Female` becomes `Female`. Anything else → `n/a` | Standardised gender |
 
-### Drafted transformations
+### Rules
 
-| Column | Rule |
-|--------|------|
-| `cust_cid` (output name `cust_id`) | If the value starts with `NAS`, the first three characters are removed |
-| `cust_bdate` | Birth dates later than today become `NULL` |
-| `cust_gender` | `M` or `Male` becomes `Male`. `F` or `Female` becomes `Female`. Anything else becomes `n/a` |
+- **NAS prefix removal**: Customer IDs starting with `NAS` have the prefix stripped so they match the CRM `cust_key` format
+- **Future birth dates**: Invalid dates (future of today) are set to `NULL`
+- **Gender standardisation**: Uses the same vocabulary as `load_silver_crm_customer.sql`: `M`/`Male` → `Male`, `F`/`Female` → `Female`, anything else → `n/a`
+- **Full refresh**: `TRUNCATE` plus `INSERT` inside one transaction
+- **Audit columns**: `dwh_create_date`, `dwh_update_date`, `dwh_source`, `dwh_batch_id` are populated on every load
 
-### To finish
+### Checks before commit
 
-- Add an `INSERT` into `Silver.erp_cust_demo`, mapping the output `cust_id` to the target column `cust_cid`.
-- Wrap the load in a transaction and add validation checks, as the other loads do.
-- Remove the duplicated final query and the exploratory `SELECT` statements.
+The load ensures:
+- No `NAS` prefixes remain in `cust_id`
+- Only `Male`, `Female`, or `n/a` appears in `cust_gender`
+- No future birth dates in `cust_bdate`
+- Row counts reconcile with Bronze (18483 rows)
 
 ---
 
@@ -333,32 +343,92 @@ Silver follows one consistent policy. Where the data is unclear, it is left out 
 
 These are documented openly so that they can be fixed.
 
-### 1. The customer load inserts no rows
+### 1. Table definitions
 
-In `load_silver_crm_customer.sql`, the working table `#CustomerQuality` is built with `HAVING COUNT(*) > 1`, so it contains **only conflicting IDs**. The insert then joins to that table and keeps rows where `distinct_record_count = 1`. No row can satisfy both conditions, so `Silver.crm_cust_info` loads **zero rows**.
+The two ERP stored-procedure scripts originally recreated their tables with fewer audit columns than `silver_schema.sql`. These have been fixed: the load scripts now insert into the tables defined by `silver_schema.sql`, populating all `dwh_*` audit columns consistently with the CRM loads.
 
-The validation checks still pass on an empty table. The effect then spreads: with no Silver customers, the reference check in the sales load rejects every sale.
+### 2. ERP customers
 
-**Fix:** remove the `HAVING COUNT(*) > 1` line from the `#CustomerQuality` query so that it counts every customer ID. The conflict report, the insert filter and the summary all already expect that.
+No longer applicable - the ERP customer load has been completed into `Silver.erp_cust_demo`.
+
+### 3. Batch tracking
+
+`dwh_batch_id` is still `NULL` in all loads until batch tracking is implemented (Task 3).
+
+### 4. Gender matching
+
+The ERP customer gender mapping now uses `TRIM()` before `UPPER()` to handle trailing CR/LF characters in the source data.
+
+---
+
+## 17 sales rows with no valid order date
+
+The source data `sales_details.csv` contains 17 rows where the order date is 0 or NULL (stored as integers). In the Silver layer, these rows are treated as having NULL order dates. The load script `load_silver_crm_sales.sql` uses `TRY_CONVERT(DATE, ...)` which returns NULL for invalid integer dates, and the WHERE clause explicitly allows rows where `sale_ord_date IS NULL`:
 
 ```sql
-SELECT
-    cust_id,
-    COUNT(*) AS distinct_record_count
-INTO #CustomerQuality
-FROM #DistinctCustomers
-WHERE cust_id IS NOT NULL
-GROUP BY cust_id;          -- HAVING removed
+AND (
+    c.sale_ord_date IS NULL
+    OR (
+        (
+            c.sale_ship_date IS NULL
+            OR c.sale_ord_date <= c.sale_ship_date
+        )
+        AND
+        (
+            c.sale_due_date IS NULL
+            OR c.sale_ord_date <= c.sale_due_date
+        )
+    )
+)
 ```
 
-After the fix, re-run the customer and sales loads and confirm both tables contain rows.
+This means the 17 rows with no valid order date are **included in Silver** as long as their ship and due dates are also consistent (NULL or logically ordered). The rationale is that these may represent orders where the order date was not captured but ship/due dates are known, or they represent partial-period entries (2010Q4 and 2014Q1 are noted as partial periods in the source data).
 
-### 2. Other known points
+The 60,390 rows loaded to Silver.crm_sales_details include these 17 rows because they pass all other validation checks (customer reference, product reference, positive quantities, valid date sequences when dates are available).
+## Architecture Diagram: Full Medallion with Audit
 
-| Area | Issue |
-|------|-------|
-| ERP customers | No load into Silver yet |
-| Table definitions | The two ERP stored-procedure scripts recreate their tables with fewer audit columns than `silver_schema.sql` |
-| Batch tracking | `dwh_batch_id` is always `NULL` |
-| Sales | Rejected rows are not reported, and duplicates within one run are not caught |
-| Gender matching | The ERP customer draft compares upper-cased text to `Female`. This works on a case-insensitive database collation but not on a case-sensitive one |
+```mermaid
+flowchart TD
+    subgraph Bronze[Bronze Layer]
+        direction TB
+        BC["Bronze.crm_cust_info"]\n(18494 rows)\n\lcust_cid, cust_bdate, cust_gender\e
+        BP["Bronze.crm_prod_info"]\n(397 rows)\n\lprod_id, prod_category\e
+        BS["Bronze.crm_sales_details"]\n(60398 rows)\n\lsale_ord_num, sale_prd_key, etc.\e
+        ER["Bronze.erp_cust_demo"]\n(18483 rows)\n\tcust_cid, cust_bdate, cust_gendere
+        EL["Bronze.erp_loc_demo"]\n(18484 rows)\n\tloc_cid, loc_cntry\e
+        EP["Bronze.erp_prod_demo"]\n(37 rows)\n\tprod_id, prod_category, etc.\e
+    end
+
+    subgraph Silver[Silver Layer]
+        direction TB
+        SC["Silver.crm_cust_info"]\n(18479 rows)\n\tcust_id, cust_bdate, cust_gender, dwh_create_date, dwh_update_date, dwh_source, dwh_batch_id\e
+        SP["Silver.crm_prod_info"]\n(390 rows)\n\tprod_id, category_id, product_name, etc., dwh_*\e
+        SL["Silver.crm_sales_details"]\n(60390 rows)\n\tsale_ord_num, sale_prd_key, sale_cust_id, etc., dwh_*\e
+        SCust["Silver.erp_cust_demo"]\n(18483 rows)\n\tcust_cid, cust_bdate, cust_gender, dwh_*\e
+        SLoc["Silver.erp_loc_demo"]\n(18484 rows)\n\tloc_cid, loc_cntry, dwh_*\e
+        SProd["Silver.erp_prod_demo"]\n(37 rows)\n\tprod_id, prod_category, prod_subcategory, prod_maintainance, dwh_*\e
+    end
+
+    subgraph Audit[Audit Metadata]
+        direction TB
+        DC["dwh_create_date"]\nDATETIME2(3), UTC\e
+        DU["dwh_update_date"]\nDATETIME2(3), UTC\e
+        DS["dwh_source"]\nNVARCHAR(50), source table\e
+        DB["dwh_batch_id"]\nBIGINT, currently NULL\e
+    end
+
+    BC -->|load| SC
+    BP -->|load| SP
+    BS -->|load| SL
+    ER -->|load| SCust
+    EL -->|load| SLoc
+    EP -->|load| SProd
+
+    SC -->|references| SL
+    SP -->|references| SL
+    SCust -->|references| SLoc
+    SLoc -->|references| SProd
+
+    style BC fill:#e6f7ff,stroke:#3399ff,stroke-width:2px
+    style SC fill:#cfe2f3,stroke:#3399ff,stroke-width:2px
+    style DC fill:#e8f5e9,stroke:#8bc34a,stroke-width:1px

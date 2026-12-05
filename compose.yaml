@@ -1,0 +1,62 @@
+services:
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    container_name: mssql_dw
+    environment:
+      - ACCEPT_EULA=Y
+      - MSSQL_SA_PASSWORD=${MSSQL_SA_PASSWORD:-StrongPassw0rd123!}
+      - MSSQL_PID=Developer
+    ports:
+      - "${MSSQL_PORT:-15784}:1433"
+    volumes:
+      - mssql_data:/var/opt/mssql
+      - ./datasets/source_crm:/var/opt/mssql/data/source_crm:ro
+      - ./datasets/source_erp:/var/opt/mssql/data/source_erp:ro
+      - ./scripts:/scripts:ro
+    cap_add:
+      - SYS_RESOURCE
+    userns: host
+    healthcheck:
+      # sqlcmd path differs between image builds (mssql-tools vs mssql-tools18),
+      # so look it up. $$ escapes $ so it is evaluated inside the container.
+      test:
+        - CMD-SHELL
+        - >-
+          $$(ls /opt/mssql-tools*/bin/sqlcmd | tail -1)
+          -S localhost -U sa -P "$$MSSQL_SA_PASSWORD" -C -Q 'SELECT 1'
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  metabase-db:
+    image: docker.io/library/postgres:15-alpine
+    container_name: metabase_db
+    environment:
+      - POSTGRES_DB=metabase
+      - POSTGRES_USER=metabase
+      - POSTGRES_PASSWORD=${MB_DB_PASSWORD:-metabase_pass}
+    volumes:
+      - mb_postgres_data:/var/lib/postgresql/data
+
+  metabase:
+    image: docker.io/metabase/metabase:latest
+    container_name: metabase
+    ports:
+      - "3000:3000"
+    environment:
+      - MB_DB_TYPE=postgres
+      - MB_DB_HOST=metabase-db
+      - MB_DB_PORT=5432
+      - MB_DB_DBNAME=metabase
+      - MB_DB_USER=metabase
+      - MB_DB_PASSWORD=${MB_DB_PASSWORD:-metabase_pass}
+      - MB_SERVE_FROM_URL=true
+    depends_on:
+      - metabase-db
+
+volumes:
+  mssql_data:
+    driver: local
+  mb_postgres_data:
+    driver: local

@@ -1,0 +1,30 @@
+# Line endings: keep everything LF (critical for cross-platform compatibility)
+*.sh        eol=lf
+*.sql       eol=lf
+Makefile    eol=lf
+*.md        eol=auto
+
+# Normalise line endings on checkout
+*           text=auto
+
+# Diff suppression for generated / binary files
+*.png       diff=false
+*.jpg       diff=false
+*.jpeg      diff=false
+
+# Ignore environment files and runtime artefacts
+.env
+
+# Podman/compose state
+*.pid
+*.lock
+
+# Docker/Podman image caches (sometimes large)
+*.tar
+*.bz2
+*.xz
+
+# Runtime artifacts (container-internal paths)
+/var/opt/mssql/data/source_crm/*
+/var/opt/mssql/data/source_erp/*
+/home/uchiha/sql-data/

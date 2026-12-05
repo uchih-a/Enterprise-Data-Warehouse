@@ -1,0 +1,16 @@
+# Local environment and runtime files
+.env
+
+# Podman/compose state
+*.pid
+*.lock
+
+# Docker/Podman image caches (sometimes large)
+*.tar
+*.bz2
+*.xz
+
+# Runtime artifacts
+/var/opt/mssql/data/source_crm/*
+/var/opt/mssql/data/source_erp/*
+/sql-data/

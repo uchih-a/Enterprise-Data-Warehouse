@@ -157,9 +157,8 @@ BEGIN TRY
         @batch_id
 
     FROM #DistinctCustomers AS d
-    INNER JOIN #CustomerQuality AS q
-        ON q.cust_id = d.cust_id
-    WHERE q.distinct_record_count = 1;
+    WHERE d.cust_id NOT IN (SELECT cust_id FROM #CustomerQuality)
+      AND d.cust_id IS NOT NULL;
 
 
     /*=========================================================
